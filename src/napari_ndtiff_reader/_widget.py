@@ -5,10 +5,13 @@ from typing import Optional
 
 import numpy as np
 from qtpy.QtCore import Qt
+from qtpy.QtGui import QKeySequence
 from qtpy.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -16,7 +19,10 @@ from qtpy.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QShortcut,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -892,5 +898,671 @@ def _make_ndtiff_worker(d, sel, xy_crop, downscale, summary, output_path):
 
         out_ds.finish()
         return output_path
+
+    return _run()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ZManualExportWidget — semi-manual per-timepoint z-reference + TIF export
+# ══════════════════════════════════════════════════════════════════════════════
+
+class ZManualExportWidget(QWidget):
+    """Semi-manual per-timepoint z-reference selection and TIF export."""
+
+    def __init__(self, napari_viewer):
+        super().__init__()
+        self.viewer = napari_viewer
+        self.dataset = None
+        self._summary: dict = {}
+        self._ch_rows: list[dict] = []
+        self._timepoints: list = []
+        self._z_vals: list = []
+        self._z_ref_map: dict = {}
+        self._dims_conn = None
+        self._inhibit_cell_signal = False
+
+        self._build_ui()
+
+        # Application-wide shortcut S → set z for current frame
+        # (skips when a text/spin widget has keyboard focus)
+        sc = QShortcut(QKeySequence("S"), self)
+        sc.setContext(Qt.ApplicationShortcut)
+        sc.activated.connect(self._shortcut_set_z)
+
+    # ------------------------------------------------------------------ UI ---
+
+    def _build_ui(self):
+        outer = QVBoxLayout()
+        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setSpacing(4)
+        self.setLayout(outer)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        outer.addWidget(scroll)
+
+        container = QWidget()
+        root = QVBoxLayout()
+        root.setSpacing(4)
+        container.setLayout(root)
+        scroll.setWidget(container)
+
+        def _sep():
+            f = QFrame()
+            f.setFrameShape(QFrame.HLine)
+            f.setFrameShadow(QFrame.Sunken)
+            return f
+
+        # --- Dataset ---
+        row = QHBoxLayout()
+        self._path_edit = QLineEdit()
+        self._path_edit.setPlaceholderText("NDTiff folder…")
+        self._path_edit.setReadOnly(True)
+        browse_btn = QPushButton("Browse…")
+        browse_btn.clicked.connect(self._browse)
+        row.addWidget(self._path_edit)
+        row.addWidget(browse_btn)
+        root.addLayout(row)
+
+        root.addWidget(_sep())
+
+        # --- Position + preview ---
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("Pos:"))
+        self._pos_combo = QComboBox()
+        self._pos_combo.setEnabled(False)
+        row2.addWidget(self._pos_combo)
+        self._preview_btn = QPushButton("Load preview")
+        self._preview_btn.setEnabled(False)
+        self._preview_btn.clicked.connect(self._load_preview)
+        row2.addWidget(self._preview_btn)
+        root.addLayout(row2)
+
+        root.addWidget(_sep())
+
+        # --- Z-ref table ---
+        zref_box = QGroupBox("Ref z per timepoint")
+        zref_lay = QVBoxLayout()
+        zref_lay.setContentsMargins(4, 4, 4, 4)
+        zref_lay.setSpacing(3)
+
+        btn_row = QHBoxLayout()
+        self._set_z_btn = QPushButton("Set z  [S]")
+        self._set_z_btn.setEnabled(False)
+        self._set_z_btn.setToolTip(
+            "Record z_ref for the current timepoint from the viewer.\n"
+            "Shortcut: S (when no text field is focused)"
+        )
+        self._set_z_btn.clicked.connect(self._set_z_current_frame)
+        self._autosync_cb = QCheckBox("Auto-sync")
+        self._autosync_cb.setToolTip("Automatically record z_ref as you step through timepoints")
+        btn_row.addWidget(self._set_z_btn)
+        btn_row.addWidget(self._autosync_cb)
+        btn_row.addStretch()
+        zref_lay.addLayout(btn_row)
+
+        self._t_table = QTableWidget(0, 2)
+        self._t_table.setHorizontalHeaderLabels(["t", "z_ref"])
+        self._t_table.horizontalHeader().setStretchLastSection(True)
+        self._t_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._t_table.setMaximumHeight(180)
+        self._t_table.cellChanged.connect(self._on_table_cell_changed)
+        zref_lay.addWidget(self._t_table)
+
+        io_row = QHBoxLayout()
+        self._save_zref_btn = QPushButton("Save z-ref…")
+        self._save_zref_btn.setEnabled(False)
+        self._save_zref_btn.clicked.connect(self._save_z_ref)
+        self._load_zref_btn = QPushButton("Load z-ref…")
+        self._load_zref_btn.clicked.connect(self._load_z_ref)
+        io_row.addWidget(self._save_zref_btn)
+        io_row.addWidget(self._load_zref_btn)
+        io_row.addStretch()
+        zref_lay.addLayout(io_row)
+
+        zref_box.setLayout(zref_lay)
+        root.addWidget(zref_box)
+
+        # --- Offsets + downscale on one row ---
+        od_row = QHBoxLayout()
+        od_row.addWidget(QLabel("Offsets:"))
+        self._offsets_edit = QLineEdit("2,3")
+        self._offsets_edit.setMaximumWidth(70)
+        od_row.addWidget(self._offsets_edit)
+        od_row.addSpacing(8)
+        od_row.addWidget(QLabel("DS×"))
+        self._ds_spin = QSpinBox()
+        self._ds_spin.setRange(1, 64)
+        self._ds_spin.setValue(2)
+        self._ds_spin.setMaximumWidth(44)
+        od_row.addWidget(self._ds_spin)
+        od_row.addStretch()
+        root.addLayout(od_row)
+
+        root.addWidget(_sep())
+
+        # --- Channels ---
+        self._ch_box = QGroupBox("Channels")
+        self._ch_layout = QVBoxLayout()
+        self._ch_layout.setContentsMargins(4, 4, 4, 4)
+        self._ch_layout.setSpacing(2)
+        self._ch_box.setLayout(self._ch_layout)
+        self._ch_box.setVisible(False)
+        root.addWidget(self._ch_box)
+
+        root.addWidget(_sep())
+
+        # --- Output directory ---
+        out_row = QHBoxLayout()
+        out_row.addWidget(QLabel("Out:"))
+        self._out_edit = QLineEdit()
+        self._out_edit.setPlaceholderText("output folder…")
+        out_browse = QPushButton("Browse…")
+        out_browse.clicked.connect(self._browse_output)
+        out_row.addWidget(self._out_edit)
+        out_row.addWidget(out_browse)
+        root.addLayout(out_row)
+
+        # --- Export ---
+        self._export_btn = QPushButton("Export")
+        self._export_btn.setEnabled(False)
+        self._export_btn.clicked.connect(self._do_export)
+        root.addWidget(self._export_btn)
+
+        self._progress = QProgressBar()
+        self._progress.setVisible(False)
+        self._status = QLabel("")
+        self._status.setWordWrap(True)
+        root.addWidget(self._progress)
+        root.addWidget(self._status)
+
+        root.addStretch()
+
+    # ------------------------------------------------------------- browse ---
+
+    def _browse(self):
+        path = QFileDialog.getExistingDirectory(
+            self, "Select NDTiff dataset folder", str(Path.home()),
+            QFileDialog.Option.DontUseNativeDialog,
+        )
+        if path:
+            self._inspect(path)
+
+    def _browse_output(self):
+        path = QFileDialog.getExistingDirectory(
+            self, "Select output folder", str(Path.home()),
+            QFileDialog.Option.DontUseNativeDialog,
+        )
+        if path:
+            self._out_edit.setText(path)
+
+    # ---------------------------------------------------------- load dataset ---
+
+    def _inspect(self, path: str):
+        from ndtiff import Dataset
+
+        self._status.setText("Opening…")
+        try:
+            self.dataset = Dataset(path)
+        except Exception as exc:
+            self._status.setText(f"Error: {exc}")
+            return
+
+        self._path_edit.setText(path)
+        self._summary = self.dataset.summary_metadata or {}
+        axes = self.dataset.axes
+
+        self._pos_combo.clear()
+        if "position" in axes:
+            for p in sorted(axes["position"]):
+                self._pos_combo.addItem(str(p), p)
+        else:
+            self._pos_combo.addItem("(default)", None)
+        self._pos_combo.setEnabled(True)
+        self._preview_btn.setEnabled(True)
+
+        self._z_vals = sorted(axes["z"]) if "z" in axes else [0]
+        self._timepoints = sorted(axes["time"]) if "time" in axes else [0]
+        self._rebuild_t_table()
+        self._rebuild_channel_rows()
+
+        self._set_z_btn.setEnabled(True)
+        self._save_zref_btn.setEnabled(True)
+        self._export_btn.setEnabled(True)
+        self._status.setText(f"Opened: {Path(path).name}")
+
+    def _rebuild_t_table(self):
+        self._inhibit_cell_signal = True
+        self._t_table.setRowCount(0)
+        mid_z = self._z_vals[len(self._z_vals) // 2] if self._z_vals else 0
+        for t in self._timepoints:
+            z_ref = self._z_ref_map.get(t, mid_z)
+            self._z_ref_map[t] = z_ref
+            row = self._t_table.rowCount()
+            self._t_table.insertRow(row)
+            t_item = QTableWidgetItem(str(t))
+            t_item.setFlags(t_item.flags() & ~Qt.ItemIsEditable)
+            self._t_table.setItem(row, 0, t_item)
+            self._t_table.setItem(row, 1, QTableWidgetItem(str(z_ref)))
+        self._inhibit_cell_signal = False
+
+    def _rebuild_channel_rows(self):
+        while self._ch_layout.count():
+            item = self._ch_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._ch_rows.clear()
+
+        if self.dataset is None or "channel" not in self.dataset.axes:
+            self._ch_box.setVisible(False)
+            return
+
+        ch_names = self._summary.get("ChNames", [])
+        ch_vals = sorted(self.dataset.axes["channel"])
+
+        hdr = QWidget()
+        hl = QHBoxLayout()
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.addWidget(QLabel("Channel"), 3)
+        hl.addWidget(QLabel("z-sl."), 1)
+        hl.addWidget(QLabel("projection"), 3)
+        hdr.setLayout(hl)
+        self._ch_layout.addWidget(hdr)
+
+        for ch in ch_vals:
+            label = str(ch_names[ch]) if ch < len(ch_names) else str(ch)
+            row_w = QWidget()
+            rl = QHBoxLayout()
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(4)
+
+            zslice_cb = QCheckBox(label)
+            zslice_cb.setChecked(True)
+
+            proj_cb = QCheckBox()
+            proj_combo = QComboBox()
+            proj_combo.addItems(["max", "mean", "sum"])
+            proj_combo.setEnabled(False)
+            proj_cb.stateChanged.connect(
+                lambda state, c=proj_combo: c.setEnabled(bool(state))
+            )
+
+            if "405" in label or "561" in label:
+                proj_cb.setChecked(True)
+                proj_combo.setEnabled(True)
+                proj_combo.setCurrentText("mean")
+
+            rl.addWidget(zslice_cb, 3)
+            pw = QWidget()
+            pl = QHBoxLayout()
+            pl.setContentsMargins(0, 0, 0, 0)
+            pl.setSpacing(2)
+            pl.addWidget(proj_cb)
+            pl.addWidget(proj_combo)
+            pw.setLayout(pl)
+            rl.addWidget(pw, 4)
+            row_w.setLayout(rl)
+            self._ch_layout.addWidget(row_w)
+
+            self._ch_rows.append({
+                "ch": ch, "label": label,
+                "zslice_cb": zslice_cb,
+                "proj_cb": proj_cb,
+                "proj_combo": proj_combo,
+            })
+
+        self._ch_box.setVisible(True)
+
+    # ---------------------------------------------------------- viewer sync ---
+
+    def _get_viewer_t_z(self) -> tuple[Optional[int], Optional[int]]:
+        labels = list(self.viewer.dims.axis_labels)
+        steps = list(self.viewer.dims.current_step)
+
+        t_val = None
+        if "time" in labels and self._timepoints:
+            idx = labels.index("time")
+            step = max(0, min(steps[idx] if idx < len(steps) else 0,
+                              len(self._timepoints) - 1))
+            t_val = self._timepoints[step]
+
+        z_val = None
+        if "z" in labels and self._z_vals:
+            idx = labels.index("z")
+            step = max(0, min(steps[idx] if idx < len(steps) else 0,
+                              len(self._z_vals) - 1))
+            z_val = self._z_vals[step]
+
+        return t_val, z_val
+
+    def _shortcut_set_z(self):
+        """S shortcut handler — ignored when a text/spin widget has focus."""
+        from qtpy.QtWidgets import QApplication
+        focused = QApplication.focusWidget()
+        if isinstance(focused, (QLineEdit, QSpinBox, QTextEdit)):
+            return
+        self._set_z_current_frame()
+
+    def _set_z_current_frame(self):
+        t_val, z_val = self._get_viewer_t_z()
+        if t_val is None or z_val is None:
+            self._status.setText("Load a preview first.")
+            return
+        self._apply_z_ref(t_val, z_val)
+        self._status.setText(f"z_ref[t={t_val}] = {z_val}")
+
+    def _apply_z_ref(self, t_val, z_val):
+        self._z_ref_map[t_val] = z_val
+        if t_val in self._timepoints:
+            row = self._timepoints.index(t_val)
+            self._inhibit_cell_signal = True
+            self._t_table.setItem(row, 1, QTableWidgetItem(str(z_val)))
+            self._t_table.selectRow(row)
+            self._inhibit_cell_signal = False
+
+    def _on_table_cell_changed(self, row: int, col: int):
+        if self._inhibit_cell_signal or col != 1:
+            return
+        item = self._t_table.item(row, 1)
+        if item is None or row >= len(self._timepoints):
+            return
+        try:
+            z_val = int(item.text())
+            z_val = min(self._z_vals, key=lambda v: abs(v - z_val))
+            self._z_ref_map[self._timepoints[row]] = z_val
+        except ValueError:
+            pass
+
+    def _on_viewer_step_changed(self, event=None):
+        t_val, z_val = self._get_viewer_t_z()
+        if t_val is not None and t_val in self._timepoints:
+            row = self._timepoints.index(t_val)
+            self._t_table.blockSignals(True)
+            self._t_table.selectRow(row)
+            self._t_table.blockSignals(False)
+        if self._autosync_cb.isChecked() and t_val is not None and z_val is not None:
+            self._apply_z_ref(t_val, z_val)
+
+    # ------------------------------------------------------- save / load z-ref ---
+
+    def _z_ref_to_dict(self) -> dict:
+        mid_z = self._z_vals[len(self._z_vals) // 2] if self._z_vals else 0
+        return {
+            "dataset": self._path_edit.text(),
+            "position": self._pos_combo.currentData(),
+            "z_vals": self._z_vals,
+            "z_ref": {str(t): self._z_ref_map.get(t, mid_z) for t in self._timepoints},
+        }
+
+    def _save_z_ref(self):
+        import json
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save z-ref", str(Path.home() / "z_ref.json"),
+            "JSON (*.json)",
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        if not path:
+            return
+        if not path.endswith(".json"):
+            path += ".json"
+        try:
+            with open(path, "w") as f:
+                json.dump(self._z_ref_to_dict(), f, indent=2)
+            self._status.setText(f"Saved z-ref → {Path(path).name}")
+        except Exception as exc:
+            self._status.setText(f"Save failed: {exc}")
+
+    def _load_z_ref(self):
+        import json
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load z-ref", str(Path.home()),
+            "JSON (*.json)",
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        if not path:
+            return
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            z_ref_raw = data.get("z_ref", {})
+            for k, v in z_ref_raw.items():
+                try:
+                    self._z_ref_map[int(k)] = int(v)
+                except (ValueError, TypeError):
+                    pass
+            self._rebuild_t_table()
+            self._status.setText(f"Loaded z-ref from {Path(path).name}")
+        except Exception as exc:
+            self._status.setText(f"Load failed: {exc}")
+
+    # ------------------------------------------------------- load preview ---
+
+    def _load_preview(self):
+        if self.dataset is None:
+            return
+
+        d = self.dataset
+        axes = d.axes
+        summary = self._summary
+        pos = self._pos_combo.currentData()
+        ch_names = summary.get("ChNames", [])
+        channels = sorted(axes["channel"]) if "channel" in axes else [None]
+        stack_axes = [ax for ax in ("time", "z") if ax in axes]
+
+        px = float(summary.get("PixelSizeUm") or 1.0)
+        zstep = float(summary.get("z-step_um") or 1.0)
+        interval_ms = float(summary.get("Interval_ms") or 1.0)
+        scale_map = {"time": interval_ms, "z": zstep}
+
+        for layer_idx, ch in enumerate(channels):
+            fixed: dict = {}
+            if pos is not None:
+                fixed["position"] = pos
+            if ch is not None:
+                fixed["channel"] = ch
+            try:
+                arr = d.as_array(axes=stack_axes, **fixed)
+                scale = tuple(scale_map.get(ax, 1.0) for ax in stack_axes) + (px, px)
+                name = (
+                    str(ch_names[ch]) if ch is not None and ch < len(ch_names)
+                    else f"Ch {ch}"
+                )
+                cmap = _COLORMAPS[layer_idx % len(_COLORMAPS)]
+                self.viewer.add_image(
+                    arr, name=f"[preview] {name}",
+                    colormap=cmap, blending="additive", scale=scale,
+                )
+                try:
+                    labels = stack_axes + ["y", "x"]
+                    current = list(self.viewer.dims.axis_labels)
+                    for i, lbl in enumerate(reversed(labels)):
+                        dim_idx = len(current) - 1 - i
+                        if dim_idx >= 0:
+                            current[dim_idx] = lbl
+                    self.viewer.dims.axis_labels = current
+                except Exception:
+                    pass
+            except Exception as exc:
+                self._status.setText(f"Preview error ch {ch}: {exc}")
+                import traceback; traceback.print_exc()
+                return
+
+        if self._dims_conn is not None:
+            try:
+                self.viewer.dims.events.current_step.disconnect(self._dims_conn)
+            except Exception:
+                pass
+        self._dims_conn = self.viewer.dims.events.current_step.connect(
+            self._on_viewer_step_changed
+        )
+        self._status.setText("Preview loaded. Navigate z, press S to set ref.")
+
+    # ----------------------------------------------------- parse / export ---
+
+    def _parse_offsets(self) -> list[int]:
+        offsets = []
+        for part in self._offsets_edit.text().split(","):
+            part = part.strip().lstrip("+")
+            try:
+                offsets.append(int(part))
+            except ValueError:
+                pass
+        return offsets
+
+    def _do_export(self):
+        if self.dataset is None:
+            return
+        output_dir = self._out_edit.text().strip()
+        if not output_dir:
+            self._status.setText("Select an output directory first.")
+            return
+
+        pos = self._pos_combo.currentData()
+        offsets = self._parse_offsets()
+        if not offsets:
+            self._status.setText("Enter at least one z offset.")
+            return
+
+        ds_factor = self._ds_spin.value()
+        ch_export = [
+            {
+                "ch": r["ch"], "label": r["label"],
+                "do_zslice": r["zslice_cb"].isChecked(),
+                "do_proj": r["proj_cb"].isChecked(),
+                "proj_type": r["proj_combo"].currentText(),
+            }
+            for r in self._ch_rows
+        ]
+
+        mid_z = self._z_vals[len(self._z_vals) // 2] if self._z_vals else 0
+        z_ref_map = {t: self._z_ref_map.get(t, mid_z) for t in self._timepoints}
+
+        n_t = len(self._timepoints)
+        n_z = len(self._z_vals)
+        n_slice_ch = sum(1 for r in ch_export if r["do_zslice"])
+        n_proj_ch = sum(1 for r in ch_export if r["do_proj"])
+        total = n_t * (n_slice_ch * len(offsets) + n_proj_ch * n_z)
+
+        self._export_btn.setEnabled(False)
+        self._progress.setMaximum(max(1, total))
+        self._progress.setValue(0)
+        self._progress.setVisible(True)
+        self._status.setText("Exporting…")
+
+        z_ref_meta = self._z_ref_to_dict()
+
+        worker = _make_z_manual_export_worker(
+            self.dataset, pos, self._z_vals, z_ref_map,
+            offsets, ch_export, self._timepoints,
+            ds_factor, output_dir, self._summary, z_ref_meta,
+        )
+        worker.yielded.connect(self._progress.setValue)
+        worker.returned.connect(self._on_export_done)
+        worker.errored.connect(self._on_export_error)
+        worker.start()
+        self._export_worker = worker
+
+    def _on_export_done(self, out_dir: str):
+        self._status.setText(f"Done → {out_dir}")
+        self._progress.setVisible(False)
+        self._export_btn.setEnabled(True)
+
+    def _on_export_error(self, exc: Exception):
+        self._status.setText(f"Export failed: {exc}")
+        self._progress.setVisible(False)
+        self._export_btn.setEnabled(True)
+        import traceback; traceback.print_exc()
+
+
+def _make_z_manual_export_worker(
+    d, pos, z_vals, z_ref_map, offsets, ch_export,
+    timepoints, ds_factor, output_dir, summary, z_ref_meta,
+):
+    @thread_worker
+    def _run():
+        import json
+        import tifffile
+
+        out_base = Path(output_dir)
+        pos_label = str(pos) if pos is not None else "0"
+        out_dir = out_base / f"position_{pos_label}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Save z_ref alongside the TIFs
+        with open(out_dir / "z_ref.json", "w") as f:
+            json.dump(z_ref_meta, f, indent=2)
+
+        px = float(summary.get("PixelSizeUm") or 1.0) * ds_factor
+        resolution = (1.0 / px, 1.0 / px) if px else None
+
+        count = 0
+
+        def read_frame(ch, t, z):
+            kwargs: dict = {}
+            if pos is not None:
+                kwargs["position"] = pos
+            if ch is not None and "channel" in d.axes:
+                kwargs["channel"] = ch
+            if "time" in d.axes:
+                kwargs["time"] = t
+            if "z" in d.axes:
+                kwargs["z"] = z
+            img = d.read_image(**kwargs)
+            if img is None:
+                h = d.image_height // ds_factor
+                w = d.image_width // ds_factor
+                return np.zeros((h, w), dtype=d.dtype)
+            return np.ascontiguousarray(img[::ds_factor, ::ds_factor])
+
+        def write_tyx(frames, path):
+            stack = np.stack(frames, axis=0)
+            tifffile.imwrite(
+                str(path), stack, imagej=True, resolution=resolution,
+                metadata={"axes": "TYX", "unit": "um"} if resolution else {"axes": "TYX"},
+            )
+
+        mid_z = z_vals[len(z_vals) // 2] if z_vals else 0
+
+        for row in ch_export:
+            ch = row["ch"]
+            label = row["label"]
+
+            if row["do_zslice"]:
+                for offset in offsets:
+                    frames = []
+                    for t in timepoints:
+                        z_ref = z_ref_map.get(t, mid_z)
+                        z_ref_idx = min(
+                            range(len(z_vals)), key=lambda i: abs(z_vals[i] - z_ref)
+                        )
+                        adj = max(0, min(len(z_vals) - 1, z_ref_idx + offset))
+                        frames.append(read_frame(ch, t, z_vals[adj]))
+                        count += 1
+                        yield count
+                    sign = "+" if offset >= 0 else ""
+                    write_tyx(frames, out_dir / f"{label}_z{sign}{offset}.tif")
+
+            if row["do_proj"]:
+                proj_type = row["proj_type"]
+                frames = []
+                for t in timepoints:
+                    slices = [
+                        read_frame(ch, t, z).astype(np.float32) for z in z_vals
+                    ]
+                    count += len(z_vals)
+                    yield count
+                    if proj_type == "max":
+                        proj = np.max(slices, axis=0)
+                    elif proj_type == "sum":
+                        proj = np.sum(slices, axis=0)
+                    else:
+                        proj = np.mean(slices, axis=0)
+                    frames.append(
+                        np.clip(proj, 0, np.iinfo(d.dtype).max).astype(d.dtype)
+                    )
+                write_tyx(frames, out_dir / f"{label}_z{proj_type}.tif")
+
+        return str(out_dir)
 
     return _run()

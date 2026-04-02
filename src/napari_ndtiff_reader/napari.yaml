@@ -5,7 +5,13 @@ contributions:
     - id: napari-ndtiff-reader.make_widget
       python_name: napari_ndtiff_reader._widget:NDTiffLoaderWidget
       title: Open NDTiff Loader
+    - id: napari-ndtiff-reader.make_z_export_widget
+      python_name: napari_ndtiff_reader._widget:ZManualExportWidget
+      title: Open Z Manual Export
   widgets:
     - command: napari-ndtiff-reader.make_widget
       display_name: NDTiff Loader
+      autogenerate: false
+    - command: napari-ndtiff-reader.make_z_export_widget
+      display_name: Z Manual Export
       autogenerate: false
