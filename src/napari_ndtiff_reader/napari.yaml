@@ -1,0 +1,11 @@
+name: napari-ndtiff-reader
+display_name: NDTiff Reader
+contributions:
+  commands:
+    - id: napari-ndtiff-reader.make_widget
+      python_name: napari_ndtiff_reader._widget:NDTiffLoaderWidget
+      title: Open NDTiff Loader
+  widgets:
+    - command: napari-ndtiff-reader.make_widget
+      display_name: NDTiff Loader
+      autogenerate: false

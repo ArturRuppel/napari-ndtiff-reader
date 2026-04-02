@@ -1,0 +1,2 @@
+[napari.manifest]
+napari-ndtiff-reader = napari_ndtiff_reader:napari.yaml
